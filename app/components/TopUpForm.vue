@@ -16,6 +16,27 @@ const amount = ref<number | undefined>(10)
 const email = ref('')
 const phone = ref('')
 const localError = ref('')
+
+// Remember the MB WAY number on this device so it is not retyped every top-up.
+const PHONE_STORAGE_KEY = 'siga_topup_phone'
+onMounted(() => {
+  try {
+    const saved = localStorage.getItem(PHONE_STORAGE_KEY)
+    if (saved && !phone.value) phone.value = saved
+  }
+  catch {
+    // storage unavailable (private mode)
+  }
+})
+
+function rememberPhone(digits: string) {
+  try {
+    localStorage.setItem(PHONE_STORAGE_KEY, digits)
+  }
+  catch {
+    // ignore quota / private mode
+  }
+}
 const methods = [
   { label: 'MB WAY', value: 'mbway' },
   { label: 'Multibanco', value: 'multibanco' },
@@ -41,6 +62,7 @@ function send() {
       localError.value = t('topup.needPhone')
       return
     }
+    rememberPhone(digits)
     emit('submit', { metodo: 'mbway', valor: Number(amount.value), telemovel: digits })
     return
   }

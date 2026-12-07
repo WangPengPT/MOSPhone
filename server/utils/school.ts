@@ -21,6 +21,10 @@ export interface SchoolUserInfo {
   IdProject?: number
   Token?: string
   AuthToken?: string
+  IdUserEncrypted?: string
+  IdUserKey?: string
+  IdUserChilds?: number[]
+  IdUserChildsEncrypted?: string[]
   SchoolYearDescription?: string
   MasterMenu?: Array<{ Path?: string, Id?: number, Description?: string, SubMenus?: unknown[] }>
   UserExtra?: {
@@ -115,7 +119,9 @@ export async function openSchoolSession(input: {
   const origin = schoolOriginFromRedirect(input.redirect)
   const serviceUrl = serviceUrlForOrigin(origin)
   const redirectUrl = new URL(input.redirect.replace(/^http:\/\//, 'https://'))
-  const sessionToken = redirectUrl.searchParams.get('SessionToken') || ''
+  // SIGA now redirects to `/webapp/initialize?guid=…`; older redirects used `SessionToken`.
+  const params = redirectUrl.searchParams
+  const sessionToken = params.get('guid') || params.get('GUID') || params.get('SessionToken') || ''
 
   const tryAttempt = async (
     method: string,
@@ -164,11 +170,12 @@ export async function openSchoolSession(input: {
 }
 
 export async function schoolGetUserData(session: SchoolSession) {
-  const idUser = session.user.IdUser
-  if (!idUser) {
-    return schoolCall(session.serviceUrl, 'GET_SessionUserData', {}, session.authToken)
+  // SIGA removed GET_SessionUserData and now requires IdUserEncrypted on GET_UserData.
+  const encrypted = session.user.IdUserEncrypted
+  if (encrypted) {
+    return schoolCall(session.serviceUrl, 'GET_UserData', { IdUserEncrypted: encrypted }, session.authToken)
   }
-  return schoolCall(session.serviceUrl, 'GET_UserData', { IdUser: idUser }, session.authToken)
+  return schoolCall(session.serviceUrl, 'GET_UserData', { IdUser: session.user.IdUser }, session.authToken)
 }
 
 export async function schoolApiGet<T = unknown>(origin: string, path: string, authToken: string, query?: Record<string, string | number | undefined>) {

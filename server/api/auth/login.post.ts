@@ -1,6 +1,6 @@
 import type { LoginObject, LoginResponse } from '#shared/siga'
 import { Result } from '#shared/siga'
-import { cleanMessage, md5, sigaRequest, succeeded } from '../../utils/siga'
+import { cleanMessage, sigaRequest, succeeded } from '../../utils/siga'
 import { assertSessionPassword, openSession, setRemember } from '../../utils/session'
 import { bindSchool, schoolSnapshot } from '../../utils/portal'
 import { serverT } from '../../utils/text'
@@ -20,7 +20,8 @@ export default defineEventHandler(async (event): Promise<LoginResponse> => {
     query: { token: body.syncToken },
     body: {
       username,
-      password: md5(password),
+      password,
+      passwordIsPlaintext: true,
       recaptchaResponse: body.recaptcha || null
     }
   })

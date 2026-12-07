@@ -137,9 +137,13 @@ export async function bindSchool(
 }
 
 /** Probe whether a restored school AuthToken is still accepted. */
-async function schoolTokenAlive(serviceUrl: string, authToken: string) {
+async function schoolTokenAlive(state: PortalState) {
+  // GET_SessionUserData was removed; GET_UserData needs the encrypted id.
+  if (!state.user.IdUserEncrypted) return false
   try {
-    const envelope = await schoolCall(serviceUrl, 'GET_SessionUserData', {}, authToken, 8000)
+    const envelope = await schoolCall(state.serviceUrl, 'GET_UserData', {
+      IdUserEncrypted: state.user.IdUserEncrypted
+    }, state.authToken, 8000)
     return envelope.ResponseCode !== SchoolResult.AccessDenied
   }
   catch {
@@ -157,20 +161,21 @@ export async function ensurePortal(
   if (ready?.ready && ready.authToken) {
     const fresh = Date.now() - (ready.checkedAt || 0) < PORTAL_FRESH_MS
     if (fresh) return ready
-    if (await schoolTokenAlive(ready.serviceUrl, ready.authToken)) {
+    if (await schoolTokenAlive(ready)) {
       ready.checkedAt = Date.now()
       return ready
     }
     dropPortal(sessionId)
   }
 
-  if (saved?.authToken) {
+  // Handoffs saved before SIGA's encrypted-id switch cannot call the portal: re-bind instead.
+  if (saved?.authToken && saved.user?.IdUserEncrypted) {
     const restored = await bindSchool(sessionId, {
       redirect,
       authToken: saved.authToken,
       user: saved.user ?? { AuthToken: saved.authToken }
     })
-    if (restored.ready && restored.authToken && await schoolTokenAlive(restored.serviceUrl, restored.authToken)) {
+    if (restored.ready && restored.authToken && await schoolTokenAlive(restored)) {
       restored.checkedAt = Date.now()
       return restored
     }
@@ -193,6 +198,7 @@ export async function persistPortalHandoff(
       session.data.schoolAuthToken === snap.authToken
       && session.data.schoolUser?.IdUser === snap.user.IdUser
       && session.data.schoolUser?.IdSchoolYear === snap.user.IdSchoolYear
+      && session.data.schoolUser?.IdUserEncrypted === snap.user.IdUserEncrypted
     ) {
       return
     }
@@ -235,7 +241,7 @@ export async function readModule(
       case 'pagamentos':
         return await readPayments(state, studentId)
       case 'notificacoes':
-        return await readNotifications(state)
+        return await readNotifications(state, studentId)
       case 'candidaturas':
         return await readApplications(state)
       case 'ementas':
@@ -297,6 +303,10 @@ export function schoolSnapshot(state: PortalState | undefined) {
       IdSchoolYear: state.user.IdSchoolYear,
       IdProject: state.user.IdProject,
       AuthToken: state.authToken,
+      IdUserEncrypted: state.user.IdUserEncrypted,
+      IdUserKey: state.user.IdUserKey,
+      IdUserChilds: Array.isArray(state.user.IdUserChilds) ? state.user.IdUserChilds : undefined,
+      IdUserChildsEncrypted: Array.isArray(state.user.IdUserChildsEncrypted) ? state.user.IdUserChildsEncrypted : undefined,
       SchoolYearDescription: state.user.SchoolYearDescription,
       UserExtra: state.user.UserExtra
         ? {
@@ -317,29 +327,91 @@ export function schoolSnapshot(state: PortalState | undefined) {
   }
 }
 
+const WALLET_API = '/apis/payshopctt/Wallet'
+const USER_DIRECTORY_TTL_MS = 60 * 1000
+const userDirectoryCache = new WeakMap<PortalState, { at: number, rows: Promise<UserDirectoryRow[]> }>()
+
+interface UserDirectoryRow {
+  idUser: number
+  encrypted: string
+  key: string
+  balance: Record<string, unknown> | null
+}
+
+/** Parent + children from GET_UserData: encrypted ids, ThinkPay keys and wallet balances. */
+function loadUserDirectory(state: PortalState) {
+  const cached = userDirectoryCache.get(state)
+  if (cached && Date.now() - cached.at < USER_DIRECTORY_TTL_MS) return cached.rows
+  const rows = schoolGetUserData(state).then((envelope) => {
+    const data = schoolOk(envelope) && envelope.ResponseObject && typeof envelope.ResponseObject === 'object'
+      ? envelope.ResponseObject as Record<string, unknown>
+      : null
+    if (!data) return []
+    const children = Array.isArray(data.ChildUsers) ? data.ChildUsers as Array<Record<string, unknown>> : []
+    return [data, ...children].map(row => ({
+      idUser: Number(row.IdUser) || 0,
+      encrypted: row.IdUserEncrypted != null ? String(row.IdUserEncrypted) : '',
+      key: row.IdUserKey != null ? String(row.IdUserKey) : '',
+      balance: row.Balance && typeof row.Balance === 'object' && !Array.isArray(row.Balance)
+        ? row.Balance as Record<string, unknown>
+        : null
+    })).filter(row => row.idUser > 0)
+  }).catch(() => [] as UserDirectoryRow[])
+  userDirectoryCache.set(state, { at: Date.now(), rows })
+  return rows
+}
+
+/** SIGA scopes per-user calls by IdUserEncrypted; plain IdUser now gets ACCESSDENIED. */
+async function encryptedIdFor(state: PortalState, idUser: number) {
+  const user = state.user
+  if (!idUser || idUser === user.IdUser) {
+    if (user.IdUserEncrypted) return user.IdUserEncrypted
+  }
+  else {
+    const index = (user.IdUserChilds || []).findIndex(id => Number(id) === idUser)
+    const fromLogin = index >= 0 ? user.IdUserChildsEncrypted?.[index] : undefined
+    if (fromLogin) return fromLogin
+  }
+  const row = (await loadUserDirectory(state)).find(item => item.idUser === (idUser || user.IdUser))
+  return row?.encrypted || ''
+}
+
+/**
+ * Wallet balance now lives on GET_UserData rows (GET_WalletBalance* were removed).
+ * Map it onto the fields views.ts already reads (AvailableBalance / ReservedBalance / HasWallet).
+ */
+async function walletBalanceFor(state: PortalState, idUser: number) {
+  const row = (await loadUserDirectory(state)).find(item => item.idUser === idUser)
+  const balance = row?.balance
+  if (!balance) return null
+  const types = Array.isArray(balance.BalanceTypes) ? balance.BalanceTypes as Array<Record<string, unknown>> : []
+  let reserved = 0
+  for (const type of types) {
+    const targets = Array.isArray(type.BalanceTargets) ? type.BalanceTargets as Array<Record<string, unknown>> : []
+    for (const target of targets) reserved += Number(target.ReserveAmount) || 0
+  }
+  return {
+    ...balance,
+    AvailableBalance: Number(balance.TotalBalance) || 0,
+    ReservedBalance: reserved,
+    HasWallet: balance.HasWallet === true
+  }
+}
+
+async function walletGet(state: PortalState, method: string, idUser: number) {
+  const encrypted = await encryptedIdFor(state, idUser)
+  return schoolApiGet<SchoolEnvelope>(state.origin, `${WALLET_API}/${method}`, state.authToken, {
+    IdUser: encrypted || undefined
+  })
+}
+
 async function readHome(state: PortalState, studentId?: string | null): Promise<ModuleResult> {
   // Home stays light: greeting + selected student balance.
   // Wallets / cards / menus / bookings / notifications load on their own pages.
   const focusId = studentId ? String(studentId) : String(state.user.IdUser || '')
   const focusUserId = Number(focusId) || state.user.IdUser || 0
-  const forChild = Boolean(focusUserId && focusUserId !== state.user.IdUser)
 
-  const focusBalance = focusUserId
-    ? await (forChild
-        ? schoolCall(state.serviceUrl, 'GET_WalletBalanceByUser', {
-            IdUser: focusUserId,
-            IdProject: state.user.IdProject,
-            IdSchoolYear: state.user.IdSchoolYear,
-            IdUserType: state.user.IdUserType
-          }, state.authToken)
-        : schoolCall(state.serviceUrl, 'GET_WalletBalance', {
-            IdUser: focusUserId,
-            IdProject: state.user.IdProject,
-            IdUserType: state.user.IdUserType,
-            IdSchoolYear: state.user.IdSchoolYear
-          }, state.authToken)
-      ).catch(() => null)
-    : null
+  const focusPayload = focusUserId ? await walletBalanceFor(state, focusUserId) : null
 
   const profile = {
     idUser: state.user.IdUser ?? null,
@@ -349,7 +421,6 @@ async function readHome(state: PortalState, studentId?: string | null): Promise<
     schoolYear: state.user.SchoolYearDescription || null
   }
 
-  const focusPayload = focusBalance && schoolOk(focusBalance) ? focusBalance.ResponseObject : null
   const homeHasWallet = (() => {
     if (!focusPayload || typeof focusPayload !== 'object') return null
     const record = focusPayload as Record<string, unknown>
@@ -372,7 +443,7 @@ async function readHome(state: PortalState, studentId?: string | null): Promise<
       booking: null,
       alerts: []
     }),
-    source: forChild ? 'SIGAService2020/GET_WalletBalanceByUser' : 'SIGAService2020/GET_WalletBalance',
+    source: 'SIGAService2020/GET_UserData',
     canTopUp: walletAllowsTopUp({ hasWallet: homeHasWallet }),
     canSaveDays: true
   }
@@ -405,8 +476,7 @@ async function readWallet(
   studentId?: string | null,
   part?: string | null
 ): Promise<ModuleResult> {
-  const idUser = studentId ? Number(studentId) || state.user.IdUser : state.user.IdUser
-  const forChild = Boolean(studentId && Number(studentId) && Number(studentId) !== state.user.IdUser)
+  const idUser = (studentId ? Number(studentId) || state.user.IdUser : state.user.IdUser) || 0
   const section = String(part || 'summary').toLowerCase()
 
   if (section === 'movements') {
@@ -415,19 +485,12 @@ async function readWallet(
       IdProject: state.user.IdProject,
       IdSchoolYear: state.user.IdSchoolYear
     }, state.authToken)
-    const fallback = !schoolOk(movements)
-      ? await schoolCall(state.serviceUrl, 'GET_WalletMovements', {
-          IdUser: idUser,
-          IdProject: state.user.IdProject,
-          IdSchoolYear: state.user.IdSchoolYear
-        }, state.authToken)
-      : movements
     return {
       ok: true,
       payload: asWallet({
-        movements: schoolOk(fallback) ? fallback.ResponseObject : null
+        movements: schoolOk(movements) ? movements.ResponseObject : null
       }),
-      message: firstMessage(fallback),
+      message: firstMessage(movements),
       source: 'SIGAService2020/GET_WalletMovementsCollectionSIGA',
       canTopUp: false,
       canSaveDays: false
@@ -435,30 +498,22 @@ async function readWallet(
   }
 
   if (section === 'cards') {
-    // Official SIGA wallet screen loads account + wallet user, not only GET_UserWallets.
-    const walletUser = await schoolCall(state.serviceUrl, 'GET_UserWalletCreate', {
-      IdUser: idUser,
-      UserToken: ''
-    }, state.authToken)
-    const accounts = await schoolCall(state.serviceUrl, 'GET_WalletAccountCollection', {
-      IdUser: idUser,
-      UserToken: ''
-    }, state.authToken)
-    const wallets = await schoolCall(state.serviceUrl, 'GET_UserWallets', {
-      IdUser: idUser
-    }, state.authToken)
+    // Wallet account data moved to the payshopctt REST API (GET_UserWallets was removed).
+    const [walletUser, accounts] = await Promise.all([
+      walletGet(state, 'GET_UserWalletCreate', idUser),
+      walletGet(state, 'GET_WalletAccountCollection', idUser)
+    ])
 
     return {
       ok: true,
       payload: asWallet({
         wallets: [
           schoolOk(walletUser) ? walletUser.ResponseObject : null,
-          schoolOk(accounts) ? accounts.ResponseObject : null,
-          schoolOk(wallets) ? wallets.ResponseObject : null
+          schoolOk(accounts) ? accounts.ResponseObject : null
         ]
       }),
-      message: firstMessage(walletUser, accounts, wallets),
-      source: 'SIGAService2020/GET_UserWalletCreate',
+      message: firstMessage(walletUser, accounts),
+      source: `${WALLET_API}/GET_UserWalletCreate`,
       canTopUp: false,
       canSaveDays: false
     }
@@ -482,25 +537,7 @@ async function readWallet(
     }
   }
 
-  const balanceByUser = forChild
-    ? await schoolCall(state.serviceUrl, 'GET_WalletBalanceByUser', {
-        IdUser: idUser,
-        IdProject: state.user.IdProject,
-        IdSchoolYear: state.user.IdSchoolYear,
-        IdUserType: state.user.IdUserType
-      }, state.authToken)
-    : null
-
-  const balance = schoolOk(balanceByUser)
-    ? balanceByUser
-    : await schoolCall(state.serviceUrl, 'GET_WalletBalance', {
-        IdUser: idUser,
-        IdProject: state.user.IdProject,
-        IdUserType: state.user.IdUserType,
-        IdSchoolYear: state.user.IdSchoolYear
-      }, state.authToken)
-
-  const balancePayload = schoolOk(balance) ? balance.ResponseObject : null
+  const balancePayload = await walletBalanceFor(state, idUser)
   const walletMeta = await loadWalletMeta(state, idUser, balancePayload)
 
   return {
@@ -515,8 +552,8 @@ async function readWallet(
       accountState: walletMeta.accountState,
       accountBlocked: walletMeta.accountBlocked
     }),
-    message: firstMessage(balance) || walletMeta.message,
-    source: forChild ? 'SIGAService2020/GET_WalletBalanceByUser' : 'SIGAService2020/GET_WalletBalance',
+    message: walletMeta.message,
+    source: 'SIGAService2020/GET_UserData',
     canTopUp: walletMeta.canTopUp,
     canSaveDays: false
   }
@@ -541,33 +578,26 @@ async function loadWalletMeta(
   })()
 
   const [walletUser, accounts, canCreate, echelons] = await Promise.all([
-    schoolCall(state.serviceUrl, 'GET_UserWalletCreate', {
-      IdUser: idUser,
-      UserToken: ''
-    }, state.authToken).catch(() => null),
-    schoolCall(state.serviceUrl, 'GET_WalletAccountCollection', {
-      IdUser: idUser,
-      UserToken: ''
-    }, state.authToken).catch(() => null),
-    // SIGA may accept bare IdUser or { IdUser }.
-    schoolCall(state.serviceUrl, 'GET_CanCreateWallet', idUser, state.authToken)
-      .catch(() => schoolCall(state.serviceUrl, 'GET_CanCreateWallet', { IdUser: idUser }, state.authToken))
-      .catch(() => null),
+    walletGet(state, 'GET_UserWalletCreate', idUser).catch(() => null),
+    walletGet(state, 'GET_WalletAccountCollection', idUser).catch(() => null),
+    // Official webapp passes a bare IdUser.
+    schoolCall(state.serviceUrl, 'GET_CanCreateWallet', idUser, state.authToken).catch(() => null),
     schoolCall(state.serviceUrl, 'GET_WalletEchelonEnum', {}, state.authToken).catch(() => null)
   ])
 
   const draft = walletUser && schoolOk(walletUser) ? asWalletCreateDraft(walletUser.ResponseObject) : null
   const blocked = accounts && schoolOk(accounts) ? accountCollectionBlocked(accounts.ResponseObject) : false
+  const draftHasWallet = Boolean(walletUser && schoolOk(walletUser) && walletId((walletUser.ResponseObject as { Id?: unknown } | null)?.Id))
   const canCreateWallet = (() => {
     if (blocked) return false
+    if (hasWalletFromBalance === true || draftHasWallet) return false
     if (canCreate && schoolOk(canCreate) && typeof canCreate.ResponseObject === 'boolean') {
       return canCreate.ResponseObject
     }
-    if (hasWalletFromBalance === true || (draft?.id != null && draft.id > 0)) return false
     return hasWalletFromBalance === false
   })()
 
-  const hasWallet = hasWalletFromBalance === true || (draft?.id != null && Number(draft.id) > 0)
+  const hasWallet = hasWalletFromBalance === true || draftHasWallet
   const accountState = draft?.idEnumAccountState ?? null
   const canTopUp = walletAllowsTopUp({
     hasWallet,
@@ -601,10 +631,10 @@ async function readBookings(
   const monthKey = normalizeMonth(month)
   const monthDate = formatPortalDay(`${monthKey}-01`)
 
+  const encrypted = await encryptedIdFor(state, idUser)
   const unitsEnvelope = await schoolCall(state.serviceUrl, 'GET_UserUnits', {
-    IdUser: idUser,
-    UserToken: '',
-    IdUserKey: null
+    IdUserEncrypted: encrypted,
+    UserToken: ''
   }, state.authToken)
 
   const subUnits = extractBookingSubUnits(schoolOk(unitsEnvelope) ? unitsEnvelope.ResponseObject : null)
@@ -634,7 +664,7 @@ async function readBookings(
 
   if (calendarType === 4 || calendarType === 5) {
     const calendar = await schoolCall(state.serviceUrl, 'GET_CAF_UserPickPeriods', {
-      IdUsers: [idUser],
+      IdUsersEncrypted: [encrypted],
       IdSubUnit: Number(selected.id),
       IdSchoolGrade: -1,
       IdSchool: -1,
@@ -662,7 +692,7 @@ async function readBookings(
 
   if (calendarType === 6) {
     const yearCalendar = await schoolCall(state.serviceUrl, 'GET_Year_UserPickPeriods', {
-      IdUser: idUser,
+      IdUserEncrypted: encrypted,
       IdSubUnit: Number(selected.id)
     }, state.authToken)
     const payload = schoolOk(yearCalendar) ? yearCalendar.ResponseObject : null
@@ -688,10 +718,10 @@ async function readBookings(
   }
 
   // Type 2 (default meal day picks): resolve school then CalendarGeneric.
-  const schoolMeta = await resolveBookingSchoolMeta(state, idUser, Number(selected.id), monthDate)
+  const schoolMeta = await resolveBookingSchoolMeta(state, encrypted, Number(selected.id), monthDate)
   const idSchool = schoolMeta.idSchool
   const dayCalendar = await schoolApiGet<SchoolEnvelope>(state.origin, '/apis/requisitions/CalendarGeneric', state.authToken, {
-    IdUser: idUser,
+    IdUserEncrypted: encrypted,
     IdSubUnit: Number(selected.id),
     Date: monthDate,
     UserToken: '',
@@ -718,7 +748,7 @@ async function readBookings(
         plates: schoolMeta.plates,
         userPick: userPick
           ? { ...userPick, IdSchool: Number((userPick as { IdSchool?: number }).IdSchool) || idSchool }
-          : { IdSubUnit: Number(selected.id), IdUser: idUser, IdSchool: idSchool }
+          : { IdSubUnit: Number(selected.id), IdUser: idUser, IdUserEncrypted: encrypted, IdSchool: idSchool }
       }),
       message: cleanMessage(dayCalendar.ResponseMessage) || undefined,
       source: '/apis/requisitions/CalendarGeneric',
@@ -754,7 +784,7 @@ async function readBookings(
 
 async function resolveBookingSchoolMeta(
   state: PortalState,
-  idUser: number,
+  encrypted: string,
   idSubUnit: number,
   monthDate: string
 ): Promise<{ idSchool: number, plates: BookingPlate[] }> {
@@ -762,12 +792,11 @@ async function resolveBookingSchoolMeta(
     state.serviceUrl,
     'GET_ProjectAndUserPlates',
     {
-      IdUser: idUser,
+      IdUserEncrypted: encrypted,
       Date: monthDate,
       ReturnUserPlates: true,
       UserToken: '',
-      IdSubUnit: idSubUnit,
-      IdUserKey: null
+      IdSubUnit: idSubUnit
     },
     state.authToken
   )
@@ -825,13 +854,20 @@ async function readPayments(state: PortalState, studentId?: string | null): Prom
   }
 }
 
-async function readNotifications(state: PortalState): Promise<ModuleResult> {
-  const data = await schoolApiGet(state.origin, '/apis/communications/UserNotifications/GetUserNotifications', state.authToken, {
-    idUser: state.user.IdUser
+async function readNotifications(state: PortalState, studentId?: string | null): Promise<ModuleResult> {
+  // GetUserNotifications was removed; the official app lists per user over a date range.
+  const idUser = (studentId ? Number(studentId) : 0) || state.user.IdUserChilds?.[0] || state.user.IdUser
+  const end = new Date()
+  const start = new Date(end.getTime() - 365 * 24 * 60 * 60 * 1000)
+  const data = await schoolApiGet<SchoolEnvelope>(state.origin, '/apis/communications/UserNotifications/GetNotificationsByIdsUser', state.authToken, {
+    idUser,
+    startDate: start.toISOString().slice(0, 10),
+    endDate: end.toISOString().slice(0, 10)
   })
   return {
     ok: true,
-    payload: asList('modules.notificacoes.label', data),
+    payload: asList('modules.notificacoes.label', schoolOk(data) ? data.ResponseObject : data),
+    message: data && 'ResponseCode' in data ? firstMessage(data) : undefined,
     source: '/apis/communications',
     canTopUp: false,
     canSaveDays: false
@@ -851,14 +887,17 @@ async function readApplications(state: PortalState): Promise<ModuleResult> {
     }
   }
 
-  // SIGA expects ListaCandidaturas/{IdProject} — "0" is rejected as invalid.
-  const data = await schoolApiGet(state.origin, `/apis/candidaturas/ListaCandidaturas/${idProject}`, state.authToken)
+  // Official webapp now calls ListaCandidaturas/{boolean}; the project id is rejected.
+  const data = await schoolApiGet<SchoolEnvelope>(state.origin, '/apis/candidaturas/ListaCandidaturas/false', state.authToken)
   const errorMessage = applicationErrorMessage(data)
+  const rows = data && typeof data === 'object' && 'ResponseCode' in data
+    ? (schoolOk(data) ? data.ResponseObject : [])
+    : data
   return {
     ok: true,
-    payload: asList('modules.candidaturas.label', errorMessage ? [] : data),
+    payload: asList('modules.candidaturas.label', errorMessage ? [] : rows),
     message: errorMessage || undefined,
-    source: `/apis/candidaturas/ListaCandidaturas/${idProject}`,
+    source: '/apis/candidaturas/ListaCandidaturas/false',
     canTopUp: false,
     canSaveDays: false
   }
@@ -1031,6 +1070,9 @@ async function saveBookings(state: PortalState, body: unknown) {
     // Calendar_UserPick schema is additionalProperties:false — never spread the GET shell.
     const wrapper: Record<string, unknown> = {
       IdUser: idUser,
+      IdUserEncrypted: typeof shell.IdUserEncrypted === 'string' && shell.IdUserEncrypted
+        ? shell.IdUserEncrypted
+        : await encryptedIdFor(state, idUser),
       IdSubUnit: idSubUnit,
       IdSchool: idSchool,
       UserToken: typeof shell.UserToken === 'string' ? shell.UserToken : '',
@@ -1109,7 +1151,7 @@ async function saveBookings(state: PortalState, body: unknown) {
   const periods = picks
     .map((pick) => {
       const date = String(pick.date || '')
-      const portalDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? formatPortalDay(date) : date
+      const portalDate = periodDateIso(date)
       if (!portalDate || pick.idPeriod == null) return null
       return {
         IdPeriod: Number(pick.idPeriod),
@@ -1123,9 +1165,11 @@ async function saveBookings(state: PortalState, body: unknown) {
     return { ok: false, message: serverT('api.incomplete'), payload: null }
   }
 
+  // Official PeriodPicksToSave: encrypted user, ISO dates, digital voucher on.
   const envelope = await schoolCall(state.serviceUrl, 'SET_PH_UsersPeriodsPicks', [{
-    IdUser: idUser,
+    IdUserEncrypted: await encryptedIdFor(state, idUser),
     IdSubUnit: idSubUnit,
+    UseDigitalVoucher: true,
     Periods: periods
   }], state.authToken)
 
@@ -1227,10 +1271,7 @@ async function createDigitalWallet(state: PortalState, body: unknown) {
     return { ok: false, message: serverT('api.incomplete'), payload: null }
   }
 
-  const draftEnvelope = await schoolCall(state.serviceUrl, 'GET_UserWalletCreate', {
-    IdUser: idUser,
-    UserToken: ''
-  }, state.authToken)
+  const draftEnvelope = await walletGet(state, 'GET_UserWalletCreate', idUser)
   if (!schoolOk(draftEnvelope) || !draftEnvelope.ResponseObject) {
     return {
       ok: false,
@@ -1267,7 +1308,8 @@ async function createDigitalWallet(state: PortalState, body: unknown) {
 
   // Official webapp builds a flat DTO — it does not resubmit the whole GET_UserWalletCreate payload.
   const walletUser = {
-    Id: Number(draft?.id ?? base.Id ?? 0) || 0,
+    // Wallet Id is an encrypted string on the payshopctt API.
+    Id: walletId(base.Id ?? draft?.id) || 0,
     IdUser: Number(draft?.idUser ?? base.IdUser ?? idUser) || idUser,
     IdUserSIGA: Number(draft?.idUserSiga ?? base.IdUserSIGA ?? 0) || 0,
     UserSIGAName: String(draft?.userSigaName ?? base.UserSIGAName ?? studentName),
@@ -1302,7 +1344,7 @@ async function createDigitalWallet(state: PortalState, body: unknown) {
     }
   }
 
-  const envelope = await schoolCall(state.serviceUrl, 'SET_WalletUser', walletUser, state.authToken)
+  const envelope = await schoolApiPost<SchoolEnvelope>(state.origin, `${WALLET_API}/SET_WalletUser`, state.authToken, walletUser)
   return {
     ok: envelope.ResponseCode === SchoolResult.Success,
     message: cleanMessage(envelope.ResponseMessage),
@@ -1457,28 +1499,18 @@ async function topUpWallet(state: PortalState, body: unknown) {
 
 /** Official ThinkPay MB WAY needs the school IdUserKey (parent or child). */
 async function resolveIdUserKey(state: PortalState, idUser: number) {
-  const envelope = await schoolGetUserData(state)
-  if (!schoolOk(envelope) || !envelope.ResponseObject || typeof envelope.ResponseObject !== 'object') {
-    return null
-  }
-  const data = envelope.ResponseObject as Record<string, unknown>
-  const selfKey = data.IdUserKey != null ? String(data.IdUserKey) : ''
-  if (Number(data.IdUser) === idUser && selfKey) return selfKey
-
-  const children = Array.isArray(data.ChildUsers) ? data.ChildUsers : []
-  for (const child of children) {
-    if (!child || typeof child !== 'object') continue
-    const row = child as Record<string, unknown>
-    if (Number(row.IdUser) === idUser && row.IdUserKey != null) return String(row.IdUserKey)
-  }
-  return selfKey || null
+  const rows = await loadUserDirectory(state)
+  return rows.find(row => row.idUser === idUser)?.key
+    || rows.find(row => row.idUser === state.user.IdUser)?.key
+    || state.user.IdUserKey
+    || null
 }
 
 /** Older municipalities still expose SET_WalletLoadMBWay (WalletAccount.IdWallet). */
 async function topUpWalletLegacyMbway(
   state: PortalState,
   context: {
-    idWallet: number
+    idWallet: WalletId
     idInstitution: number
   },
   amount: number,
@@ -1522,14 +1554,8 @@ async function topUpWalletLegacyMbway(
 
 async function walletTopUpContext(state: PortalState, idUser: number) {
   const [accountsEnvelope, walletUserEnvelope] = await Promise.all([
-    schoolCall(state.serviceUrl, 'GET_WalletAccountCollection', {
-      IdUser: idUser,
-      UserToken: ''
-    }, state.authToken),
-    schoolCall(state.serviceUrl, 'GET_UserWalletCreate', {
-      IdUser: idUser,
-      UserToken: ''
-    }, state.authToken)
+    walletGet(state, 'GET_WalletAccountCollection', idUser),
+    walletGet(state, 'GET_UserWalletCreate', idUser)
   ])
 
   if (!schoolOk(accountsEnvelope) || !schoolOk(walletUserEnvelope)) return null
@@ -1540,7 +1566,7 @@ async function walletTopUpContext(state: PortalState, idUser: number) {
     : null
 
   // Official: IdWalletUser param ← account.IdWallet; IdInstitution ← walletUser.IdWalletInstitution
-  const idWallet = Number(account?.IdWallet ?? account?.idWallet) || 0
+  const idWallet = walletId(account?.IdWallet ?? account?.idWallet)
   const idInstitution = Number(
     walletUser?.IdWalletInstitution
     ?? walletUser?.idWalletInstitution
@@ -1648,8 +1674,8 @@ const MAX_REFUND_FILE_BYTES = 1048576
 const REFUND_FILE_EXT = /\.(pdf|png|jpe?g)$/i
 
 type RefundDeposit = {
-  idWalletMovement: number
-  idWalletUser: number
+  idWalletMovement: WalletId
+  idWalletUser: WalletId
   amount: number
   amountCanBeRefund: number
   canBeRefund: boolean
@@ -1663,15 +1689,10 @@ async function listRefundDeposits(state: PortalState, body: unknown) {
   const idUser = payload.studentId ? Number(payload.studentId) || state.user.IdUser || 0 : state.user.IdUser || 0
   if (!idUser) return { ok: false, message: serverT('api.incomplete'), payload: null }
 
-  // Official UI passes a bare IdUser number to GET_WalletDeposits.
-  const [depositsEnvelope, thresholdEnvelope] = await Promise.all([
-    schoolCall(state.serviceUrl, 'GET_WalletDeposits', idUser, state.authToken),
-    schoolCall(state.serviceUrl, 'GET_WalletRefundENUMType', null, state.authToken).catch(() => null)
+  const [envelope, thresholdEnvelope] = await Promise.all([
+    walletGet(state, 'GET_WalletDeposits', idUser),
+    walletRefundThreshold(state).catch(() => null)
   ])
-  let envelope = depositsEnvelope
-  if (!schoolOk(envelope)) {
-    envelope = await schoolCall(state.serviceUrl, 'GET_WalletDeposits', { IdUser: idUser }, state.authToken)
-  }
   if (!schoolOk(envelope)) {
     return {
       ok: false,
@@ -1682,10 +1703,7 @@ async function listRefundDeposits(state: PortalState, body: unknown) {
 
   const deposits = asRefundDeposits(envelope.ResponseObject)
   // Official: AmountThreshold = ResponseObject - 1; files required when amount >= threshold.
-  const thresholdRaw = thresholdEnvelope && schoolOk(thresholdEnvelope)
-    ? Number(thresholdEnvelope.ResponseObject)
-    : NaN
-  const fileThreshold = Number.isFinite(thresholdRaw) ? thresholdRaw - 1 : null
+  const fileThreshold = thresholdEnvelope ?? null
   return {
     ok: true,
     message: cleanMessage(envelope.ResponseMessage),
@@ -1708,11 +1726,14 @@ async function refundCosts(state: PortalState, body: unknown) {
     return { ok: false, message: serverT('api.incomplete'), payload: null }
   }
 
-  const envelope = await schoolCall(state.serviceUrl, 'GET_WalletRefundCosts', {
-    IdUser: idUser,
+  const idWallet = await walletIdFor(state, idUser)
+  if (!idWallet) return { ok: false, message: serverT('api.needWallet'), payload: null }
+  // Official now keys refund costs by IdWallet (REST).
+  const envelope = await schoolApiPost<SchoolEnvelope>(state.origin, `${WALLET_API}/GET_WalletRefundCosts`, state.authToken, {
+    IdWallet: idWallet,
     CloseAccount: false,
     Amount: amount
-  }, state.authToken)
+  })
   if (!schoolOk(envelope) || !envelope.ResponseObject || typeof envelope.ResponseObject !== 'object') {
     return {
       ok: false,
@@ -1736,8 +1757,8 @@ async function refundCosts(state: PortalState, body: unknown) {
 async function requestWalletRefund(state: PortalState, body: unknown) {
   const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>
   const idUser = payload.studentId ? Number(payload.studentId) || state.user.IdUser || 0 : state.user.IdUser || 0
-  const idWalletMovement = Number(payload.idWalletMovement)
-  const idWalletUser = Number(payload.idWalletUser)
+  const idWalletMovement = walletId(payload.idWalletMovement)
+  const idWalletUser = walletId(payload.idWalletUser)
   const amount = Number(payload.amount)
   const observations = String(payload.observations || '').trim()
   const acceptedTerms = payload.acceptedTerms === true
@@ -1760,21 +1781,20 @@ async function requestWalletRefund(state: PortalState, body: unknown) {
   }
 
   // Official RequireFiles: close-account OR amount >= (GET_WalletRefundENUMType - 1).
-  const thresholdEnvelope = await schoolCall(state.serviceUrl, 'GET_WalletRefundENUMType', null, state.authToken)
-  const thresholdRaw = schoolOk(thresholdEnvelope) ? Number(thresholdEnvelope.ResponseObject) : NaN
-  const fileThreshold = Number.isFinite(thresholdRaw) ? thresholdRaw - 1 : null
+  const fileThreshold = await walletRefundThreshold(state).catch(() => null)
   const filesRequired = fileThreshold == null || amount >= fileThreshold
   if (filesRequired && (!ibanFile || !ccFile)) {
     return { ok: false, message: serverT('refund.needFiles'), payload: null }
   }
 
   // Gate used by official UI before opening the refund form.
-  if (idWalletUser) {
-    const gate = await schoolCall(state.serviceUrl, 'GET_WalletRefundOrCloseAccount', {
+  const idWallet = idWalletUser || await walletIdFor(state, idUser)
+  if (idWallet) {
+    const gate = await schoolApiPost<SchoolEnvelope>(state.origin, `${WALLET_API}/GET_WalletRefundOrCloseAccount`, state.authToken, {
       IdUser: idUser,
-      IdWalletUser: idWalletUser,
+      IdWalletUser: idWallet,
       IdRefundType: WalletRefundType.Refund
-    }, state.authToken)
+    })
     if (!schoolOk(gate)) {
       return {
         ok: false,
@@ -1784,8 +1804,9 @@ async function requestWalletRefund(state: PortalState, body: unknown) {
     }
   }
 
-  const envelope = await schoolCall(state.serviceUrl, 'SET_WalletRefundRequest', {
+  const envelope = await schoolApiPost<SchoolEnvelope>(state.origin, `${WALLET_API}/SET_WalletRefundRequest`, state.authToken, {
     IdUser: idUser,
+    IdWallet: idWallet || undefined,
     IdWalletMovement: idWalletMovement,
     Amount: amount,
     PaymentMode: WalletRefundPaymentMode.BankTransfer,
@@ -1795,7 +1816,7 @@ async function requestWalletRefund(state: PortalState, body: unknown) {
     // Official toPayshopFile returns {} when no file was chosen.
     IBANFile: ibanFile || {},
     CCFile: ccFile || {}
-  }, state.authToken, 60000)
+  }, 60000)
 
   return {
     ok: envelope.ResponseCode === SchoolResult.Success,
@@ -1803,6 +1824,41 @@ async function requestWalletRefund(state: PortalState, body: unknown) {
       || (envelope.ResponseCode === SchoolResult.Success ? serverT('refund.sent') : serverT('refund.rejected')),
     payload: envelope.ResponseObject
   }
+}
+
+/** Official: files required when amount >= (GET_WalletRefundENUMType - 1). */
+async function walletRefundThreshold(state: PortalState) {
+  const envelope = await schoolApiGet<SchoolEnvelope>(state.origin, `${WALLET_API}/GET_WalletRefundENUMType`, state.authToken)
+  const raw = schoolOk(envelope) ? Number(envelope.ResponseObject) : NaN
+  return Number.isFinite(raw) ? raw - 1 : null
+}
+
+async function walletIdFor(state: PortalState, idUser: number) {
+  const accounts = await walletGet(state, 'GET_WalletAccountCollection', idUser).catch(() => null)
+  const account = accounts && schoolOk(accounts) ? firstWalletAccount(accounts.ResponseObject) : null
+  return walletId(account?.IdWallet ?? account?.idWallet)
+}
+
+/** Wallet ids are encrypted strings since the 2026 payshopctt API; older nodes used numbers. */
+type WalletId = string | number
+
+function walletId(value: unknown): WalletId {
+  if (typeof value === 'string' && value.trim()) return /^\d+$/.test(value.trim()) ? Number(value) : value.trim()
+  const num = Number(value)
+  return Number.isFinite(num) && num > 0 ? num : ''
+}
+
+/** SET_PH_UsersPeriodsPicks PeriodDate: official sends dayjs(day).toISOString() (Lisbon midnight). */
+function periodDateIso(value: string) {
+  const raw = String(value || '').trim()
+  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/)
+  const dashed = raw.match(/^(\d{2})-(\d{2})-(\d{4})/)
+  const [y, m, d] = iso ? [iso[1], iso[2], iso[3]] : dashed ? [dashed[3], dashed[2], dashed[1]] : []
+  if (!y) return ''
+  const utcMidnight = Date.UTC(Number(y), Number(m) - 1, Number(d))
+  const lisbon = new Date(new Date(utcMidnight).toLocaleString('en-US', { timeZone: 'Europe/Lisbon' }))
+  const offsetMs = lisbon.getTime() - new Date(new Date(utcMidnight).toLocaleString('en-US', { timeZone: 'UTC' })).getTime()
+  return new Date(utcMidnight - offsetMs).toISOString()
 }
 
 function asRefundDeposits(value: unknown): RefundDeposit[] {
@@ -1815,13 +1871,13 @@ function asRefundDeposits(value: unknown): RefundDeposit[] {
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue
     const item = row as Record<string, unknown>
-    const idWalletMovement = Number(item.IdWalletMovement ?? item.idWalletMovement)
-    if (!Number.isFinite(idWalletMovement) || idWalletMovement <= 0) continue
+    const idWalletMovement = walletId(item.IdWalletMovement ?? item.idWalletMovement)
+    if (!idWalletMovement) continue
     const amountCanBeRefund = Number(item.AmountCanBeRefund ?? item.amountCanBeRefund) || 0
     const canBeRefund = Boolean(item.CanBeRefund ?? item.canBeRefund) && amountCanBeRefund > 0
     out.push({
       idWalletMovement,
-      idWalletUser: Number(item.IdWalletUser ?? item.idWalletUser) || 0,
+      idWalletUser: walletId(item.IdWalletUser ?? item.idWalletUser ?? item.IdWallet),
       amount: Number(item.Amount ?? item.amount) || 0,
       amountCanBeRefund,
       canBeRefund,

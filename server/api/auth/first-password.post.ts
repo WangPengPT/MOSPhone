@@ -1,4 +1,4 @@
-import { cleanMessage, md5, sigaRequest, succeeded } from '../../utils/siga'
+import { cleanMessage, sigaRequest, succeeded } from '../../utils/siga'
 import { serverT } from '../../utils/text'
 
 export default defineEventHandler(async (event) => {
@@ -15,7 +15,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const envelope = await sigaRequest('SetPasswordFirstAccess', {
-    body: { idUserCentral, password: md5(password) }
+    body: { idUserCentral, password, passwordIsPlaintext: true }
   })
 
   return {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 type Deposit = {
-  idWalletMovement: number
-  idWalletUser: number
+  idWalletMovement: string | number
+  idWalletUser: string | number
   amount: number
   amountCanBeRefund: number
   canBeRefund: boolean
@@ -28,7 +28,7 @@ const loading = ref(false)
 const localError = ref('')
 const deposits = ref<Deposit[]>([])
 const fileThreshold = ref<number | null>(null)
-const selectedId = ref<number | null>(null)
+const selectedId = ref<string | number | null>(null)
 const amount = ref<number | undefined>()
 const iban = ref('')
 const iban2 = ref('')

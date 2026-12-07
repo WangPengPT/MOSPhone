@@ -1,4 +1,4 @@
-import { cleanMessage, md5, sigaRequest, succeeded } from '../../utils/siga'
+import { cleanMessage, sigaRequest, succeeded } from '../../utils/siga'
 import { serverT } from '../../utils/text'
 
 export default defineEventHandler(async (event) => {
@@ -9,7 +9,7 @@ export default defineEventHandler(async (event) => {
   assertPassword(event, password)
 
   const envelope = await sigaRequest('ResetPasswordByToken', {
-    body: { token, password: md5(password) }
+    body: { token, password, passwordIsPlaintext: true }
   })
 
   return {

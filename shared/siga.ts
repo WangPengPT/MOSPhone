@@ -39,6 +39,11 @@ export interface SigaSession {
     IdSchoolYear?: number
     IdProject?: number
     AuthToken?: string
+    /** SIGA now scopes user calls by encrypted ids (2026 portal update). */
+    IdUserEncrypted?: string
+    IdUserKey?: string
+    IdUserChilds?: number[]
+    IdUserChildsEncrypted?: string[]
     SchoolYearDescription?: string
     UserExtra?: {
       DisplayName?: string
