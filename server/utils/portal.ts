@@ -464,7 +464,7 @@ async function readProfile(state: PortalState): Promise<ModuleResult> {
   return {
     ok: true,
     payload: asProfile(user, schoolOk(userData) ? userData.ResponseObject : null),
-    message: !schoolOk(userData) ? cleanMessage(userData.ResponseMessage) : undefined,
+    message: !schoolOk(userData) ? schoolMessage(userData.ResponseMessage) : undefined,
     source: 'SIGAService2020/GET_UserData',
     canTopUp: false,
     canSaveDays: false
@@ -650,7 +650,7 @@ async function readBookings(
         mode: 'days',
         canEdit: false
       }),
-      message: !schoolOk(unitsEnvelope) ? cleanMessage(unitsEnvelope.ResponseMessage) : undefined,
+      message: !schoolOk(unitsEnvelope) ? schoolMessage(unitsEnvelope.ResponseMessage) : undefined,
       source: 'SIGAService2020/GET_UserUnits',
       canTopUp: false,
       canSaveDays: false
@@ -683,7 +683,7 @@ async function readBookings(
         mode: 'periods',
         canEdit: true
       }),
-      message: !schoolOk(calendar) ? cleanMessage(calendar.ResponseMessage) : undefined,
+      message: !schoolOk(calendar) ? schoolMessage(calendar.ResponseMessage) : undefined,
       source: 'SIGAService2020/GET_CAF_UserPickPeriods',
       canTopUp: false,
       canSaveDays: schoolOk(calendar)
@@ -710,7 +710,7 @@ async function readBookings(
         mode: 'periods',
         canEdit
       }),
-      message: !schoolOk(yearCalendar) ? cleanMessage(yearCalendar.ResponseMessage) : undefined,
+      message: !schoolOk(yearCalendar) ? schoolMessage(yearCalendar.ResponseMessage) : undefined,
       source: 'SIGAService2020/GET_Year_UserPickPeriods',
       canTopUp: false,
       canSaveDays: canEdit
@@ -750,7 +750,7 @@ async function readBookings(
           ? { ...userPick, IdSchool: Number((userPick as { IdSchool?: number }).IdSchool) || idSchool }
           : { IdSubUnit: Number(selected.id), IdUser: idUser, IdUserEncrypted: encrypted, IdSchool: idSchool }
       }),
-      message: cleanMessage(dayCalendar.ResponseMessage) || undefined,
+      message: schoolMessage(dayCalendar.ResponseMessage) || undefined,
       source: '/apis/requisitions/CalendarGeneric',
       canTopUp: false,
       canSaveDays: !locked
@@ -770,7 +770,7 @@ async function readBookings(
       plates: schoolMeta.plates,
       userPick: null
     }),
-    message: cleanMessage(
+    message: schoolMessage(
       (dayCalendar as SchoolEnvelope)?.ResponseMessage
       || (typeof dayCalendar === 'object' && dayCalendar && 'text' in dayCalendar
         ? String((dayCalendar as { text?: string }).text || '')
@@ -818,39 +818,54 @@ async function resolveBookingSchoolMeta(
 }
 
 async function readPayments(state: PortalState, studentId?: string | null): Promise<ModuleResult> {
-  const idUser = studentId ? Number(studentId) || state.user.IdUser : state.user.IdUser
-  const invoices = await schoolCall(state.serviceUrl, 'GET_TC_Faturas', {
+  const idUser = (studentId ? Number(studentId) || state.user.IdUser : state.user.IdUser) || 0
+  // Official parent screen uses GET_Faturas (GET_TC_Faturas answers "aluno não encontrado";
+  // GET_TC_Pagamentos only lists payment methods, not payments).
+  const invoices = await schoolCall(state.serviceUrl, 'GET_Faturas', {
     IdUser: idUser,
+    IdSchoolYear: state.user.IdSchoolYear,
     IdProject: state.user.IdProject,
-    IdSchoolYear: state.user.IdSchoolYear
-  }, state.authToken)
-  const payments = await schoolCall(state.serviceUrl, 'GET_TC_Pagamentos', {
-    IdUser: idUser,
-    IdProject: state.user.IdProject,
-    IdSchoolYear: state.user.IdSchoolYear
-  }, state.authToken)
-  const balances = await schoolCall(state.serviceUrl, 'GET_TC_Saldos', {
-    IdUser: idUser,
-    IdProject: state.user.IdProject,
-    IdSchoolYear: state.user.IdSchoolYear
+    IdComprovativoHeader: null
   }, state.authToken)
 
-  const merged = [
-    ...(Array.isArray(schoolOk(payments) ? payments.ResponseObject : null) ? payments.ResponseObject as unknown[] : []),
-    ...(Array.isArray(schoolOk(invoices) ? invoices.ResponseObject : null) ? invoices.ResponseObject as unknown[] : [])
-  ]
+  const documents = schoolOk(invoices) && invoices.ResponseObject && typeof invoices.ResponseObject === 'object'
+    ? (invoices.ResponseObject as { Documento?: unknown }).Documento
+    : null
+  const items = (Array.isArray(documents) ? documents as Array<Record<string, unknown>> : [])
+    .map(invoiceItem)
 
   return {
     ok: true,
-    payload: asList('modules.pagamentos.label', merged.length ? merged : {
-      payments: schoolOk(payments) ? payments.ResponseObject : null,
-      invoices: schoolOk(invoices) ? invoices.ResponseObject : null,
-      balances: schoolOk(balances) ? balances.ResponseObject : null
-    }),
-    message: firstMessage(invoices, payments, balances),
-    source: 'SIGAService2020/GET_TC_Faturas',
+    payload: { kind: 'list', titleKey: 'modules.pagamentos.label', items: items.slice(0, 60) },
+    // NODATA just means no invoices yet — not an error worth showing.
+    message: invoices.ResponseCode === SchoolResult.NoData ? undefined : firstMessage(invoices),
+    source: 'SIGAService2020/GET_Faturas',
     canTopUp: false,
     canSaveDays: false
+  }
+}
+
+function invoiceItem(doc: Record<string, unknown>, index: number) {
+  const text = (value: unknown) => value == null ? '' : String(value).trim()
+  const paidOn = text(doc.DataPagamento)
+  const dueOn = text(doc.DataLimitePagamento)
+  const toPay = Number(String(doc.ValorAPagar ?? '').replace(',', '.')) || 0
+  const paid = Boolean(paidOn) && !(toPay > 0)
+  const units = doc.Detalhes && typeof doc.Detalhes === 'object'
+    ? (doc.Detalhes as { Unidade?: Array<{ Descricao?: unknown }> }).Unidade
+    : null
+  const what = Array.isArray(units)
+    ? [...new Set(units.map(unit => text(unit.Descricao)).filter(Boolean))].join(', ')
+    : ''
+  return {
+    id: text(doc.IdComprovativoHeader) || String(index),
+    title: [text(doc.Descricao) || serverT('modules.pagamentos.label'), text(doc.Codigo)].filter(Boolean).join(' '),
+    subtitle: [text(doc.DataEmissao), what].filter(Boolean).join(' · ') || undefined,
+    meta: paid
+      ? `${serverT('payments.paid')} ${paidOn}`
+      : [serverT('payments.toPay'), dueOn ? `· ${serverT('payments.dueDate')} ${dueOn}` : ''].filter(Boolean).join(' '),
+    amount: text(paid ? doc.ValorTotal : (doc.ValorAPagar || doc.ValorTotal)) || null,
+    tone: paid ? 'success' as const : 'warning' as const
   }
 }
 
@@ -937,7 +952,7 @@ async function readMenus(state: PortalState, studentId?: string | null): Promise
       studentId: String(idUser),
       payload: schoolOk(envelope) ? envelope.ResponseObject : null
     }),
-    message: !schoolOk(envelope) ? cleanMessage(envelope.ResponseMessage) : undefined,
+    message: !schoolOk(envelope) ? schoolMessage(envelope.ResponseMessage) : undefined,
     source: 'SIGAService2020/GET_Year_UserFirmsMenus',
     canTopUp: false,
     canSaveDays: false
@@ -1134,14 +1149,14 @@ async function saveBookings(state: PortalState, body: unknown) {
       return {
         ok: false,
         needRelogin: true,
-        message: cleanMessage(envelope.ResponseMessage) || serverT('api.signIn'),
+        message: schoolMessage(envelope.ResponseMessage) || serverT('api.signIn'),
         payload: envelope.ResponseObject
       }
     }
 
     return {
       ok: code === SchoolResult.Success && !limited,
-      message: cleanMessage(envelope.ResponseMessage)
+      message: schoolMessage(envelope.ResponseMessage)
         || (limited ? serverT('bookings.limitReached') : '')
         || (code === SchoolResult.Success ? '' : serverT('module.bookingUnconfirmed')),
       payload: envelope.ResponseObject
@@ -1173,9 +1188,10 @@ async function saveBookings(state: PortalState, body: unknown) {
     Periods: periods
   }], state.authToken)
 
+  const saved = schoolOk(envelope) && envelope.ResponseCode === SchoolResult.Success
   return {
-    ok: schoolOk(envelope) && envelope.ResponseCode === SchoolResult.Success,
-    message: cleanMessage(envelope.ResponseMessage),
+    ok: saved,
+    message: schoolMessage(envelope.ResponseMessage) || (saved ? '' : serverT('module.bookingUnconfirmed')),
     payload: envelope.ResponseObject
   }
 }
@@ -1254,7 +1270,7 @@ async function readGate(state: PortalState, studentId?: string | null): Promise<
   return {
     ok: true,
     payload: asList('modules.portaria.label', schoolOk(envelope) ? envelope.ResponseObject : null),
-    message: !schoolOk(envelope) ? cleanMessage(envelope.ResponseMessage) : undefined,
+    message: !schoolOk(envelope) ? schoolMessage(envelope.ResponseMessage) : undefined,
     source: 'SIGAService2020/GET_RequestManagement_userEE',
     canTopUp: false,
     canSaveDays: false
@@ -1275,7 +1291,7 @@ async function createDigitalWallet(state: PortalState, body: unknown) {
   if (!schoolOk(draftEnvelope) || !draftEnvelope.ResponseObject) {
     return {
       ok: false,
-      message: cleanMessage(draftEnvelope.ResponseMessage) || serverT('api.portalHidden'),
+      message: schoolMessage(draftEnvelope.ResponseMessage) || serverT('api.portalHidden'),
       payload: null
     }
   }
@@ -1347,7 +1363,7 @@ async function createDigitalWallet(state: PortalState, body: unknown) {
   const envelope = await schoolApiPost<SchoolEnvelope>(state.origin, `${WALLET_API}/SET_WalletUser`, state.authToken, walletUser)
   return {
     ok: envelope.ResponseCode === SchoolResult.Success,
-    message: cleanMessage(envelope.ResponseMessage),
+    message: schoolMessage(envelope.ResponseMessage),
     payload: envelope.ResponseObject
   }
 }
@@ -1453,7 +1469,7 @@ async function topUpWallet(state: PortalState, body: unknown) {
     })
 
     if (responseCode !== SchoolResult.Success) {
-      const school = cleanMessage(envelope.ResponseMessage)
+      const school = schoolMessage(envelope.ResponseMessage)
       // Only fall back when the ThinkPay route itself is missing (older nodes).
       if (/404|not\s*found|cannot\s*get|não\s*encontr/i.test(school)) {
         return topUpWalletLegacyMbway(state, context, amount, localPhone)
@@ -1470,7 +1486,7 @@ async function topUpWallet(state: PortalState, body: unknown) {
     return {
       ok: true,
       waiting: true,
-      message: cleanMessage(envelope.ResponseMessage) || serverT('module.topUpSent'),
+      message: schoolMessage(envelope.ResponseMessage) || serverT('module.topUpSent'),
       payload: envelope.ResponseObject
     }
   }
@@ -1492,7 +1508,7 @@ async function topUpWallet(state: PortalState, body: unknown) {
   }, state.authToken)
   return {
     ok: envelope.ResponseCode === SchoolResult.Success,
-    message: cleanMessage(envelope.ResponseMessage),
+    message: schoolMessage(envelope.ResponseMessage),
     payload: envelope.ResponseObject
   }
 }
@@ -1532,7 +1548,7 @@ async function topUpWalletLegacyMbway(
     responseObject: envelope.ResponseObject
   })
   if (responseCode !== SchoolResult.Success) {
-    const school = cleanMessage(envelope.ResponseMessage)
+    const school = schoolMessage(envelope.ResponseMessage)
     return {
       ok: false,
       message: school && school !== 'Não foi possível concluir o pedido.'
@@ -1547,7 +1563,7 @@ async function topUpWalletLegacyMbway(
     waiting: !rejected,
     message: rejected
       ? mbwayFailureMessage(loadCode, envelope.ResponseMessage)
-      : cleanMessage(envelope.ResponseMessage) || serverT('module.topUpSent'),
+      : schoolMessage(envelope.ResponseMessage) || serverT('module.topUpSent'),
     payload: envelope.ResponseObject
   }
 }
@@ -1696,7 +1712,7 @@ async function listRefundDeposits(state: PortalState, body: unknown) {
   if (!schoolOk(envelope)) {
     return {
       ok: false,
-      message: cleanMessage(envelope.ResponseMessage) || serverT('refund.loadFailed'),
+      message: schoolMessage(envelope.ResponseMessage) || serverT('refund.loadFailed'),
       payload: null
     }
   }
@@ -1706,7 +1722,7 @@ async function listRefundDeposits(state: PortalState, body: unknown) {
   const fileThreshold = thresholdEnvelope ?? null
   return {
     ok: true,
-    message: cleanMessage(envelope.ResponseMessage),
+    message: schoolMessage(envelope.ResponseMessage),
     payload: {
       deposits,
       refundableCount: deposits.filter(item => item.canBeRefund && item.amountCanBeRefund > 0).length,
@@ -1737,14 +1753,14 @@ async function refundCosts(state: PortalState, body: unknown) {
   if (!schoolOk(envelope) || !envelope.ResponseObject || typeof envelope.ResponseObject !== 'object') {
     return {
       ok: false,
-      message: cleanMessage(envelope.ResponseMessage) || serverT('refund.costsFailed'),
+      message: schoolMessage(envelope.ResponseMessage) || serverT('refund.costsFailed'),
       payload: null
     }
   }
   const row = envelope.ResponseObject as Record<string, unknown>
   return {
     ok: true,
-    message: cleanMessage(envelope.ResponseMessage),
+    message: schoolMessage(envelope.ResponseMessage),
     payload: {
       amountTransfer: Number(row.AmountTransfer ?? row.amountTransfer) || 0,
       feeTransfer: Number(row.FeeTransfer ?? row.feeTransfer) || 0,
@@ -1798,7 +1814,7 @@ async function requestWalletRefund(state: PortalState, body: unknown) {
     if (!schoolOk(gate)) {
       return {
         ok: false,
-        message: cleanMessage(gate.ResponseMessage) || serverT('refund.notAllowed'),
+        message: schoolMessage(gate.ResponseMessage) || serverT('refund.notAllowed'),
         payload: null
       }
     }
@@ -1820,7 +1836,7 @@ async function requestWalletRefund(state: PortalState, body: unknown) {
 
   return {
     ok: envelope.ResponseCode === SchoolResult.Success,
-    message: cleanMessage(envelope.ResponseMessage)
+    message: schoolMessage(envelope.ResponseMessage)
       || (envelope.ResponseCode === SchoolResult.Success ? serverT('refund.sent') : serverT('refund.rejected')),
     payload: envelope.ResponseObject
   }
@@ -1992,9 +2008,18 @@ function toPortalBookingDate(value: unknown) {
   return ''
 }
 
+/** SIGA puts bare status codes ("SUCCESS", "ERROR"…) in ResponseMessage; never show those as text. */
+function schoolMessage(raw?: string | null) {
+  if (!raw || !String(raw).trim()) return ''
+  const text = cleanMessage(raw)
+  return /^(success|nodata|no data|error|accessdenied|access denied)$/i.test(text) ? '' : text
+}
+
 function firstMessage(...envelopes: Array<{ ResponseCode: number, ResponseMessage?: string | null }>) {
   for (const envelope of envelopes) {
-    if (!schoolOk(envelope) && envelope.ResponseMessage) return cleanMessage(envelope.ResponseMessage)
+    if (!schoolOk(envelope) && envelope.ResponseMessage) {
+      return schoolMessage(envelope.ResponseMessage) || serverT('api.portalOpen')
+    }
   }
   return undefined
 }

@@ -244,6 +244,11 @@ export const en = {
     confirmedTitle: 'Top-up credited',
     confirmedBody: 'Your balance has been updated.'
   },
+  payments: {
+    paid: 'Paid',
+    toPay: 'To pay',
+    dueDate: 'Due'
+  },
   refund: {
     title: 'Request a refund',
     action: 'Refund',

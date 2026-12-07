@@ -75,6 +75,7 @@ const asyncKey = computed(() => moduleCacheKey(props.module, studentId.value, {
 }))
 
 // lazy + cache: tab switches paint immediately from payload / warm data.
+const hydrated = useHydrated()
 const { data, pending, error, refresh } = useAsyncData(
   asyncKey,
   async () => {
@@ -173,7 +174,8 @@ const bookings = computed(() => panel.value?.kind === 'bookings' ? panel.value :
 const menus = computed(() => panel.value?.kind === 'menus' ? panel.value : null)
 const failure = computed(() => error.value ? errorText(error.value) : (!data.value?.ok ? data.value?.message : ''))
 const empty = computed(() => {
-  if (pending.value || failure.value) return false
+  // Before hydration nothing has loaded yet — showing "empty" would also break SSR/client parity.
+  if (!hydrated.value || pending.value || failure.value) return false
   if (bookings.value || menus.value) return false
   if (!panel.value) return true
   // Home / wallet always render their own layout — never show the generic empty card.
@@ -517,7 +519,7 @@ const walletPanel = computed(() => panel.value?.kind === 'wallet' ? panel.value 
     <p v-if="failure" class="text-sm whitespace-pre-line text-red-800">{{ failure }}</p>
     <p v-if="note" class="text-sm whitespace-pre-line ink-soft">{{ note }}</p>
 
-    <div v-if="pending && !bookings && !menus && !panel" class="space-y-4">
+    <div v-if="hydrated && pending && !bookings && !menus && !panel" class="space-y-4">
       <div class="h-10 w-40 animate-pulse rounded-2xl bg-[rgb(28_28_28_/_0.04)]" />
       <div class="h-16 w-56 animate-pulse rounded-2xl bg-[rgb(28_28_28_/_0.04)]" />
       <div class="h-28 animate-pulse rounded-2xl bg-[rgb(28_28_28_/_0.04)]" />

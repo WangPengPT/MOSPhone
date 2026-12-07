@@ -10,6 +10,10 @@ const { refresh: runPortalRefresh, pending: refreshPending } = usePortalRefresh(
 
 const { data, pending, refresh: refreshBootstrap } = usePortalBootstrap()
 const resumePending = ref(false)
+const hydrated = useHydrated()
+// Loading state is client-only; keep it off during hydration so the markup matches the SSR HTML.
+const busy = computed(() => hydrated.value && (refreshPending.value || pending.value))
+const opening = computed(() => hydrated.value && (pending.value || resumePending.value))
 let lastResumeAt = 0
 let hiddenAt = 0
 
@@ -173,10 +177,10 @@ function active(to: string) {
         <button
           type="button"
           class="pressable flex items-center gap-3 text-left text-sm ink-soft hover:text-ink"
-          :disabled="refreshPending || pending"
+          :disabled="busy"
           @click="onRefresh"
         >
-          <UIcon name="i-lucide-refresh-cw" class="size-4" :class="(refreshPending || pending) ? 'animate-spin' : ''" />
+          <UIcon name="i-lucide-refresh-cw" class="size-4" :class="busy ? 'animate-spin' : ''" />
           {{ t('module.refresh') }}
         </button>
         <button type="button" class="pressable text-left text-sm ink-soft hover:text-ink" @click="logout">{{ t('shell.logout') }}</button>
@@ -227,7 +231,7 @@ function active(to: string) {
       </header>
 
       <main class="rise mx-auto w-full min-h-0 min-w-0 max-w-3xl flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-3 py-5 sm:px-4 sm:py-6 lg:py-7 lg:pb-14">
-        <p v-if="pending || resumePending" class="mb-5 text-sm ink-soft">{{ t('shell.opening') }}</p>
+        <p v-if="opening" class="mb-5 text-sm ink-soft">{{ t('shell.opening') }}</p>
         <div v-else-if="data?.needRelogin" class="surface mb-5 space-y-3 rounded-2xl px-4 py-4">
           <p class="font-display text-xl tracking-[-0.02em]">{{ t('panel.reloginTitle') }}</p>
           <p class="text-sm leading-relaxed ink-soft">{{ data.message || t('panel.reloginBody') }}</p>
@@ -283,10 +287,10 @@ function active(to: string) {
           <button
             type="button"
             class="nav-item pressable mt-4 flex w-full items-center gap-3 rounded-xl px-2 py-3 text-left"
-            :disabled="refreshPending || pending"
+            :disabled="busy"
             @click="onRefresh"
           >
-            <UIcon name="i-lucide-refresh-cw" class="size-5 text-ink" :class="(refreshPending || pending) ? 'animate-spin' : ''" />
+            <UIcon name="i-lucide-refresh-cw" class="size-5 text-ink" :class="busy ? 'animate-spin' : ''" />
             <span>{{ t('module.refresh') }}</span>
           </button>
           <button

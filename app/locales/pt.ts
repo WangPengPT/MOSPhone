@@ -246,6 +246,11 @@ export const pt = {
     confirmedTitle: 'Carregamento creditado',
     confirmedBody: 'O saldo foi atualizado.'
   },
+  payments: {
+    paid: 'Pago',
+    toPay: 'Por pagar',
+    dueDate: 'Limite'
+  },
   refund: {
     title: 'Pedir devolução',
     action: 'Devolução',

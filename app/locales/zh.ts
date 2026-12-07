@@ -246,6 +246,11 @@ export const zh = {
     confirmedTitle: '充值已到账',
     confirmedBody: '余额已更新。'
   },
+  payments: {
+    paid: '已付款',
+    toPay: '待付款',
+    dueDate: '截止'
+  },
   refund: {
     title: '申请退还余额',
     action: '退还',
